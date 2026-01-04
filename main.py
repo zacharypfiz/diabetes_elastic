@@ -3,11 +3,29 @@ import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
 from sklearn.datasets import load_diabetes
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import train_test_split, RepeatedKFold, cross_val_score
 from sklearn.preprocessing import StandardScaler
-from sklearn.linear_model import ElasticNetCV
+from sklearn.linear_model import ElasticNetCV, ElasticNet
+from sklearn.pipeline import Pipeline
 from sklearn.metrics import mean_squared_error, r2_score, mean_absolute_error
 import statsmodels.api as sm
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+RANDOM_STATE = 42
+TEST_SIZE = 0.2
+N_SPLITS = 5
+N_REPEATS = 3  # For RepeatedKFold
+
+# Features to exclude from analysis (empty = use all features)
+# Examples:
+#   []                              -> Model A: all features
+#   ['ldl']                         -> Model B: drop LDL
+#   ['cholesterol']                 -> Model C: drop cholesterol
+#   ['cholesterol', 'chol_hdl_ratio'] -> Model D: LDL only, no ratio
+EXCLUDE_FEATURES = ['cholesterol', 'chol_hdl_ratio']
 
 
 # ============================================================
@@ -23,18 +41,60 @@ def load_data():
     return df
 
 
-def prepare_data(df, test_size=0.2, random_state=42):
-    """Split and scale the data."""
+def prepare_data(df, test_size=TEST_SIZE, random_state=RANDOM_STATE):
+    """Split data (scaling handled by Pipeline)."""
     X = df.drop('target', axis=1)
     y = df['target']
 
-    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=test_size, random_state=random_state)
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=test_size, random_state=random_state
+    )
 
-    scaler = StandardScaler()
-    X_train_scaled = scaler.fit_transform(X_train)
-    X_test_scaled = scaler.transform(X_test)
+    return X, y, X_train, X_test, y_train, y_test
 
-    return X, y, X_train, X_test, y_train, y_test, X_train_scaled, X_test_scaled, scaler
+
+def apply_feature_exclusions(X, X_train, X_test, exclude_features):
+    """Drop excluded features from full and split datasets."""
+    if not exclude_features:
+        return X, X_train, X_test, []
+
+    missing = [f for f in exclude_features if f not in X.columns]
+    if missing:
+        print(f"\nWarning: excluded features not found and ignored: {missing}")
+
+    cols_to_drop = [f for f in exclude_features if f in X.columns]
+    X_filtered = X.drop(columns=cols_to_drop)
+    X_train_filtered = X_train.drop(columns=cols_to_drop)
+    X_test_filtered = X_test.drop(columns=cols_to_drop)
+
+    if X_filtered.shape[1] == 0:
+        raise ValueError("All features were excluded; please keep at least one feature.")
+
+    return X_filtered, X_train_filtered, X_test_filtered, cols_to_drop
+
+
+def create_pipeline(alpha=None, l1_ratio=None):
+    """
+    Create a Pipeline that handles scaling + ElasticNet.
+    This prevents data leakage by ensuring scaling happens inside CV folds.
+    """
+    if alpha is not None and l1_ratio is not None:
+        # Fixed hyperparameters
+        model = ElasticNet(alpha=alpha, l1_ratio=l1_ratio, random_state=RANDOM_STATE)
+    else:
+        # Use CV to find best hyperparameters with RepeatedKFold
+        cv = RepeatedKFold(n_splits=N_SPLITS, n_repeats=N_REPEATS, random_state=RANDOM_STATE)
+        model = ElasticNetCV(
+            l1_ratio=[0.1, 0.5, 0.7, 0.9, 0.95, 1.0],
+            alphas=np.logspace(-4, 1, 50),
+            cv=cv,
+            random_state=RANDOM_STATE
+        )
+
+    return Pipeline([
+        ('scaler', StandardScaler()),
+        ('elasticnet', model)
+    ])
 
 
 # ============================================================
@@ -61,21 +121,24 @@ def run_eda(df):
 # ============================================================
 # 2. ELASTICNET MODEL
 # ============================================================
-def run_elasticnet(X, X_train_scaled, X_test_scaled, y_train, y_test):
-    """Train and evaluate ElasticNet model."""
+def run_elasticnet(X, X_train, X_test, y_train, y_test, excluded_features=None):
+    """Train and evaluate ElasticNet model using Pipeline."""
     print("="*50)
-    print("ELASTICNET MODEL")
+    print("ELASTICNET MODEL (with Pipeline)")
     print("="*50)
+    print(f"Using RepeatedKFold: {N_SPLITS} splits × {N_REPEATS} repeats = {N_SPLITS * N_REPEATS} total fits")
+    if excluded_features:
+        print(f"Excluded features: {excluded_features}")
+    print(f"Training on {X.shape[1]} features: {list(X.columns)}")
 
-    elastic_net = ElasticNetCV(
-        l1_ratio=[0.1, 0.5, 0.7, 0.9, 0.95, 1.0],
-        alphas=np.logspace(-4, 1, 50),
-        cv=5,
-        random_state=42
-    )
-    elastic_net.fit(X_train_scaled, y_train)
+    # Create and fit pipeline
+    pipeline = create_pipeline()
+    pipeline.fit(X_train, y_train)
 
-    y_pred = elastic_net.predict(X_test_scaled)
+    # Get the fitted ElasticNet model from pipeline
+    elastic_net = pipeline.named_steps['elasticnet']
+
+    y_pred = pipeline.predict(X_test)
 
     print(f"\nBest alpha: {elastic_net.alpha_:.4f}")
     print(f"Best l1_ratio: {elastic_net.l1_ratio_:.2f}")
@@ -83,6 +146,12 @@ def run_elasticnet(X, X_train_scaled, X_test_scaled, y_train, y_test):
     print(f"  R² Score: {r2_score(y_test, y_pred):.4f}")
     print(f"  MAE: {mean_absolute_error(y_test, y_pred):.4f}")
     print(f"  RMSE: {np.sqrt(mean_squared_error(y_test, y_pred)):.4f}")
+
+    # Cross-validation score on full training set
+    cv = RepeatedKFold(n_splits=N_SPLITS, n_repeats=N_REPEATS, random_state=RANDOM_STATE)
+    cv_scores = cross_val_score(pipeline, X_train, y_train, cv=cv, scoring='r2')
+    print(f"\nCross-validation R² (on training set):")
+    print(f"  Mean: {cv_scores.mean():.4f} ± {cv_scores.std():.4f}")
 
     print(f"\nFeature Coefficients:")
     for name, coef in sorted(zip(X.columns, elastic_net.coef_), key=lambda x: abs(x[1]), reverse=True):
@@ -99,7 +168,7 @@ def run_elasticnet(X, X_train_scaled, X_test_scaled, y_train, y_test):
     plt.tight_layout()
     plt.show()
 
-    return elastic_net, y_pred
+    return pipeline, y_pred
 
 
 # ============================================================
@@ -146,11 +215,15 @@ def run_diagnostics(y_test, y_pred):
 # ============================================================
 # 4. OLS SIGNIFICANCE (P-VALUES)
 # ============================================================
-def run_ols_significance(X, X_train_scaled, y_train):
+def run_ols_significance(X, X_train, y_train):
     """Run OLS model for p-values and confidence intervals."""
     print("="*50)
     print("OLS FEATURE SIGNIFICANCE")
     print("="*50)
+
+    # Scale training data for OLS
+    scaler = StandardScaler()
+    X_train_scaled = scaler.fit_transform(X_train)
 
     X_train_sm = sm.add_constant(X_train_scaled)
     ols_model = sm.OLS(y_train, X_train_sm).fit()
@@ -179,19 +252,17 @@ def run_ols_significance(X, X_train_scaled, y_train):
 # ============================================================
 def run_bootstrap(X, y, n_bootstrap=500, alpha=None, l1_ratio=None):
     """
-    Bootstrap analysis for ElasticNet coefficients.
+    Bootstrap analysis for ElasticNet coefficients using Pipeline.
 
     Returns confidence intervals, selection frequency, and coefficient distributions.
     """
     print("="*50)
     print(f"BOOTSTRAP ANALYSIS ({n_bootstrap} iterations)")
     print("="*50)
-    print("\nRunning bootstrap... this may take a moment.")
+    print("\nRunning bootstrap with Pipeline (no leakage)... this may take a moment.")
 
     n_features = X.shape[1]
     bootstrap_coefs = np.zeros((n_bootstrap, n_features))
-
-    scaler = StandardScaler()
 
     for i in range(n_bootstrap):
         # Resample with replacement
@@ -199,23 +270,12 @@ def run_bootstrap(X, y, n_bootstrap=500, alpha=None, l1_ratio=None):
         X_boot = X.iloc[indices]
         y_boot = y.iloc[indices]
 
-        # Scale
-        X_boot_scaled = scaler.fit_transform(X_boot)
+        # Create pipeline (handles scaling internally)
+        pipeline = create_pipeline(alpha=alpha, l1_ratio=l1_ratio)
+        pipeline.fit(X_boot, y_boot)
 
-        # Fit model (use fixed alpha/l1_ratio if provided, otherwise CV)
-        if alpha is not None and l1_ratio is not None:
-            from sklearn.linear_model import ElasticNet
-            model = ElasticNet(alpha=alpha, l1_ratio=l1_ratio, random_state=42)
-        else:
-            model = ElasticNetCV(
-                l1_ratio=[0.1, 0.5, 0.7, 0.9, 0.95, 1.0],
-                alphas=np.logspace(-4, 1, 20),  # Fewer alphas for speed
-                cv=3,  # Fewer folds for speed
-                random_state=42
-            )
-
-        model.fit(X_boot_scaled, y_boot)
-        bootstrap_coefs[i, :] = model.coef_
+        # Extract coefficients from the pipeline
+        bootstrap_coefs[i, :] = pipeline.named_steps['elasticnet'].coef_
 
         if (i + 1) % 100 == 0:
             print(f"  Completed {i + 1}/{n_bootstrap} iterations")
@@ -248,10 +308,13 @@ def run_bootstrap(X, y, n_bootstrap=500, alpha=None, l1_ratio=None):
     print("  - 'unstable': CI crosses zero (effect might be zero)")
 
     # Visualization: Coefficient distributions
-    fig, axes = plt.subplots(2, 5, figsize=(15, 8))
-    axes = axes.flatten()
+    n_cols = min(5, n_features)
+    n_rows = int(np.ceil(n_features / n_cols))
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(3 * n_cols, 3 * n_rows))
+    axes = np.atleast_1d(axes).flatten()
 
-    for idx, ax in enumerate(axes):
+    for idx in range(n_features):
+        ax = axes[idx]
         ax.hist(bootstrap_coefs[:, idx], bins=30, edgecolor='black', alpha=0.7)
         ax.axvline(x=0, color='red', linestyle='--', lw=2)
         ax.axvline(x=coef_mean[idx], color='blue', linestyle='-', lw=2)
@@ -259,6 +322,9 @@ def run_bootstrap(X, y, n_bootstrap=500, alpha=None, l1_ratio=None):
         ax.axvline(x=ci_upper[idx], color='green', linestyle=':', lw=1.5)
         ax.set_title(f'{X.columns[idx]}')
         ax.set_xlabel('Coefficient')
+
+    for ax in axes[n_features:]:
+        ax.axis('off')
 
     plt.suptitle('Bootstrap Coefficient Distributions\n(red=0, blue=mean, green=95% CI)', y=1.02)
     plt.tight_layout()
@@ -288,18 +354,168 @@ def run_bootstrap(X, y, n_bootstrap=500, alpha=None, l1_ratio=None):
 
 
 # ============================================================
-# 6. RUN ALL
+# 6. CHOLESTEROL VS LDL COMPARISON
+# ============================================================
+def run_cholesterol_comparison(df):
+    """
+    Compare three models:
+    A: All features (baseline)
+    B: Total cholesterol only (drop LDL)
+    C: LDL only (drop total cholesterol)
+
+    Tests whether total cholesterol or LDL is more informative.
+    """
+    print("="*60)
+    print("CHOLESTEROL VS LDL COMPARISON")
+    print("="*60)
+    print("\nComparing:")
+    print("  Model A: All features (cholesterol + LDL)")
+    print("  Model B: Total cholesterol only (drop LDL)")
+    print("  Model C: LDL only (drop total cholesterol)")
+    print("  Model D: LDL only, no chol_hdl_ratio")
+    print()
+
+    y = df['target']
+
+    def train_model(X, y):
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y, test_size=TEST_SIZE, random_state=RANDOM_STATE
+        )
+
+        # Use Pipeline to prevent leakage
+        pipeline = create_pipeline()
+        pipeline.fit(X_train, y_train)
+        y_pred = pipeline.predict(X_test)
+
+        # Extract the ElasticNet model for coefficients
+        model = pipeline.named_steps['elasticnet']
+
+        return model, y_test, y_pred, X.columns
+
+    # Model A: All features
+    X_a = df.drop('target', axis=1)
+    model_a, y_test, y_pred_a, cols_a = train_model(X_a, y)
+
+    # Model B: Drop LDL (keep cholesterol)
+    X_b = df.drop(['target', 'ldl'], axis=1)
+    model_b, _, y_pred_b, cols_b = train_model(X_b, y)
+
+    # Model C: Drop cholesterol (keep LDL)
+    X_c = df.drop(['target', 'cholesterol'], axis=1)
+    model_c, _, y_pred_c, cols_c = train_model(X_c, y)
+
+    # Model D: Drop cholesterol and chol_hdl_ratio (keep LDL only)
+    X_d = df.drop(['target', 'cholesterol', 'chol_hdl_ratio'], axis=1)
+    model_d, _, y_pred_d, cols_d = train_model(X_d, y)
+
+    # Results
+    results = [
+        ('A (All features)', model_a, y_pred_a, cols_a, ['cholesterol', 'ldl']),
+        ('B (Cholesterol only)', model_b, y_pred_b, cols_b, ['cholesterol']),
+        ('C (LDL only)', model_c, y_pred_c, cols_c, ['ldl']),
+        ('D (LDL, no ratio)', model_d, y_pred_d, cols_d, ['ldl']),
+    ]
+
+    metrics = []
+    for name, model, y_pred, cols, highlight in results:
+        r2 = r2_score(y_test, y_pred)
+        rmse = np.sqrt(mean_squared_error(y_test, y_pred))
+        mae = mean_absolute_error(y_test, y_pred)
+        metrics.append((name, r2, rmse, mae))
+
+        print("-"*60)
+        print(f"MODEL {name}")
+        print("-"*60)
+        print(f"  Features: {list(cols)}")
+        print(f"  Best alpha: {model.alpha_:.4f}, l1_ratio: {model.l1_ratio_:.2f}")
+        print(f"  R² Score:   {r2:.4f}")
+        print(f"  RMSE:       {rmse:.4f}")
+        print(f"  MAE:        {mae:.4f}")
+        print(f"\n  Coefficients:")
+        for feat, coef in sorted(zip(cols, model.coef_), key=lambda x: abs(x[1]), reverse=True):
+            marker = " <--" if feat in highlight else ""
+            print(f"    {feat:20s}: {coef:+.4f}{marker}")
+        print()
+
+    # Comparison summary
+    print("="*60)
+    print("COMPARISON SUMMARY")
+    print("="*60)
+    print(f"{'Model':<25} {'R²':>10} {'MAE':>10} {'RMSE':>10}")
+    print("-"*60)
+    for name, r2, rmse, mae in metrics:
+        print(f"{name:<25} {r2:>10.4f} {mae:>10.4f} {rmse:>10.4f}")
+    print("-"*60)
+
+    # Find best
+    best_idx = np.argmax([m[1] for m in metrics])
+    print(f"\n→ Best model: {metrics[best_idx][0]} (R² = {metrics[best_idx][1]:.4f})")
+
+    r2_a, r2_b, r2_c, r2_d = metrics[0][1], metrics[1][1], metrics[2][1], metrics[3][1]
+
+    if r2_b > r2_c:
+        print("  Total cholesterol is more informative than LDL alone.")
+    elif r2_c > r2_b:
+        print("  LDL is more informative than total cholesterol alone.")
+    else:
+        print("  Both provide similar predictive power.")
+
+    if r2_a > max(r2_b, r2_c) + 0.01:
+        print("  Keeping both features provides meaningful improvement.")
+    else:
+        print("  Dropping one may be acceptable (minimal loss).")
+
+    if r2_c > r2_d + 0.01:
+        print("  chol_hdl_ratio adds value beyond LDL alone.")
+    else:
+        print("  chol_hdl_ratio provides minimal additional value over LDL.")
+
+    # Visualization
+    _, axes = plt.subplots(2, 2, figsize=(14, 10))
+    axes = axes.flatten()
+
+    for ax, (name, model, y_pred, cols, highlight) in zip(axes, results):
+        coef_df = pd.DataFrame({'feature': cols, 'coefficient': model.coef_})
+        coef_df = coef_df.sort_values('coefficient')
+        colors = ['blue' if f in highlight else 'gray' for f in coef_df['feature']]
+        ax.barh(coef_df['feature'], coef_df['coefficient'], color=colors, alpha=0.7)
+        ax.axvline(x=0, color='red', linestyle='--')
+        ax.set_xlabel('Coefficient')
+        r2 = r2_score(y_test, y_pred)
+        ax.set_title(f'Model {name}\n(R²={r2:.4f})')
+
+    plt.suptitle('Blue = cholesterol/LDL features', y=1.02)
+    plt.tight_layout()
+    plt.show()
+
+    return model_a, model_b, model_c, model_d
+
+
+# ============================================================
+# 7. RUN ALL
 # ============================================================
 def run_all():
     """Run the complete analysis pipeline."""
     df = load_data()
-    X, y, X_train, X_test, y_train, y_test, X_train_scaled, X_test_scaled, scaler = prepare_data(df)
+    X, y, X_train, X_test, y_train, y_test = prepare_data(df)
+    try:
+        X_model, X_train_model, X_test_model, excluded = apply_feature_exclusions(
+            X, X_train, X_test, EXCLUDE_FEATURES
+        )
+    except ValueError as exc:
+        print(f"\nError: {exc}")
+        return
 
     run_eda(df)
-    elastic_net, y_pred = run_elasticnet(X, X_train_scaled, X_test_scaled, y_train, y_test)
+    pipeline, y_pred = run_elasticnet(
+        X_model, X_train_model, X_test_model, y_train, y_test, excluded_features=excluded
+    )
     run_diagnostics(y_test, y_pred)
-    run_ols_significance(X, X_train_scaled, y_train)
-    run_bootstrap(X, y, n_bootstrap=500, alpha=elastic_net.alpha_, l1_ratio=elastic_net.l1_ratio_)
+    run_ols_significance(X_model, X_train_model, y_train)
+
+    # Extract alpha and l1_ratio from the fitted pipeline
+    elastic_net = pipeline.named_steps['elasticnet']
+    run_bootstrap(X_model, y, n_bootstrap=500, alpha=elastic_net.alpha_, l1_ratio=elastic_net.l1_ratio_)
 
 
 # ============================================================
@@ -308,21 +524,33 @@ def run_all():
 def main():
     """Interactive menu for running different analyses."""
     df = load_data()
-    X, y, X_train, X_test, y_train, y_test, X_train_scaled, X_test_scaled, scaler = prepare_data(df)
+    X, y, X_train, X_test, y_train, y_test = prepare_data(df)
+    try:
+        X_model, X_train_model, X_test_model, excluded = apply_feature_exclusions(
+            X, X_train, X_test, EXCLUDE_FEATURES
+        )
+    except ValueError as exc:
+        print(f"\nError: {exc}")
+        return
 
-    elastic_net = None
+    pipeline = None
     y_pred = None
 
-    menu = """
+    exclude_display = EXCLUDE_FEATURES if EXCLUDE_FEATURES else "None"
+    menu = f"""
 ============================================================
-DIABETES ELASTICNET ANALYSIS
+DIABETES ELASTICNET ANALYSIS (Pipeline + RepeatedKFold)
 ============================================================
+Config: random_state={RANDOM_STATE}, test_size={TEST_SIZE}, cv={N_SPLITS}×{N_REPEATS}
+Exclude features (for modeling): {exclude_display}
+------------------------------------------------------------
 1. Exploratory Data Analysis (EDA + Heatmap)
 2. Train ElasticNet Model
 3. Diagnostic Plots (requires #2 first)
 4. OLS Significance (p-values)
 5. Bootstrap Analysis (requires #2 first, ~1 min)
-6. Run All
+6. Cholesterol vs LDL Comparison
+7. Run All
 0. Exit
 ============================================================
 """
@@ -334,20 +562,27 @@ DIABETES ELASTICNET ANALYSIS
         if choice == '1':
             run_eda(df)
         elif choice == '2':
-            elastic_net, y_pred = run_elasticnet(X, X_train_scaled, X_test_scaled, y_train, y_test)
+            pipeline, y_pred = run_elasticnet(
+                X_model, X_train_model, X_test_model, y_train, y_test, excluded_features=excluded
+            )
         elif choice == '3':
             if y_pred is None:
                 print("\n⚠ Please run ElasticNet model first (option 2)")
             else:
                 run_diagnostics(y_test, y_pred)
         elif choice == '4':
-            run_ols_significance(X, X_train_scaled, y_train)
+            run_ols_significance(X_model, X_train_model, y_train)
         elif choice == '5':
-            if elastic_net is None:
+            if pipeline is None:
                 print("\n⚠ Please run ElasticNet model first (option 2)")
             else:
-                run_bootstrap(X, y, n_bootstrap=500, alpha=elastic_net.alpha_, l1_ratio=elastic_net.l1_ratio_)
+                elastic_net = pipeline.named_steps['elasticnet']
+                run_bootstrap(
+                    X_model, y, n_bootstrap=500, alpha=elastic_net.alpha_, l1_ratio=elastic_net.l1_ratio_
+                )
         elif choice == '6':
+            run_cholesterol_comparison(df)
+        elif choice == '7':
             run_all()
         elif choice == '0':
             print("Goodbye!")
