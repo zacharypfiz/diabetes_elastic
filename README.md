@@ -202,8 +202,8 @@ Each fold validates on a different 20%. The final score averages all 5.
 | Metric | What It Tells You |
 |--------|-------------------|
 | **R²** | % of variance explained. 0.5 = model explains 50% of target variability. |
-| **RMSE** | Average error in target units. Penalizes large errors heavily. |
 | **MAE** | Average absolute error. More robust to outliers than RMSE. |
+| **RMSE** | Average error in target units. Penalizes large errors heavily. |
 
 **Tip:** If RMSE >> MAE, you have some very wrong predictions. If RMSE ≈ MAE, errors are consistent.
 
